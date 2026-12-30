@@ -1,0 +1,143 @@
+// bad-claudy configuration (JSONC: comments and trailing commas supported).
+// Paths starting with ~ expand to $HOME when generating AppArmor profiles.
+// Run `bad-claudy preview` to inspect generated rules; see ~/.config/bad-claudy/README.md.
+{
+  // Default duration for `bad-claudy pause` (e.g. "10m", "30m", "2h").
+  "defaultPauseDuration": "30m",
+
+  // Desktop notification settings (`bad-claudy notify on`).
+  "notifications": {
+    "dedupeWindowSeconds": 10,
+    "notifyInComplainMode": true,
+    // Exact paths or fnmatch globs muted from desktop popups (still blocked and logged in `bad-claudy logs`).
+    // Example: "/etc/machine-id" (Bun probes it on every startup when hardwareFingerprinting is enabled).
+    "mutePaths": []
+  },
+
+  // Targets: mode is "complain" (log only) or "enforce" (block + log).
+  // childPolicy is "inherit" (child commands share rules) or "unconfined" (Claude binary only).
+  "targets": {
+    "cli": {
+      "enabled": true,
+      "mode": "complain",
+      "binaryGlob": "~/.local/share/claude/versions/*",
+      "childPolicy": "inherit"
+    },
+    "desktop": {
+      "enabled": false,
+      "mode": "complain",
+      "binaryGlob": "/usr/lib/claude-desktop/claude-desktop",
+      "childPolicy": "inherit",
+      // Diverts /etc/apparmor.d/claude-desktop via dpkg-divert so apt upgrades cannot reset it to unconfined.
+      "protectAgainstAptReset": true
+    }
+  },
+
+  // Home directory policy:
+  // - "allow": allow ~/** by default while audit-denying every enabled group in `denyGroups` and `extraDenyPaths`.
+  // - "allowlist": deny everything in ~ except `allowPaths` and `devToolCaches` (strictest).
+  "homePolicy": "allow",
+
+  // Paths explicitly allowed (`bad-claudy allow <path>`). Required inside ~ only when homePolicy is "allowlist".
+  "allowPaths": [],
+
+  // Dev tool caches/configs used when homePolicy is "allowlist" (e.g. "~/.cache/**", "~/.npm/**", "~/.config/gh/**").
+  "devToolCaches": [],
+
+  // Preset audit-deny groups (all disabled by default — set "enabled": true on any group you want to block).
+  // Enabled groups override all allow rules, block access in enforce mode, and emit kernel logs + notifications.
+  "denyGroups": {
+    "hardwareFingerprinting": {
+      "enabled": false,
+      "description": "Blocks reading OS, motherboard, BIOS, and firmware identifiers.",
+      "paths": [
+        "/etc/machine-id",
+        "/var/lib/dbus/machine-id",
+        "/sys/devices/virtual/dmi/**",
+        "/sys/class/dmi/**",
+        "/sys/firmware/**"
+      ]
+    },
+    "processSnooping": {
+      "enabled": false,
+      "description": "Prevents reading other processes in /proc (cmdline, environ, maps, fd, status) while allowing Claude's own /proc/<self>.",
+      "mode": "proc_self_only",
+      "paths": [
+        "/proc/[0-9]*/cmdline",
+        "/proc/[0-9]*/environ",
+        "/proc/[0-9]*/maps",
+        "/proc/[0-9]*/fd/**",
+        "/proc/[0-9]*/status"
+      ]
+    },
+    "networkSocketEnumeration": {
+      "enabled": false,
+      "description": "Blocks listing host TCP/UDP/UNIX sockets and ARP table via /proc/net while keeping basic routing info.",
+      "paths": [
+        "/proc/net/tcp",
+        "/proc/net/tcp6",
+        "/proc/net/udp",
+        "/proc/net/udp6",
+        "/proc/net/unix",
+        "/proc/net/arp"
+      ]
+    },
+    "ssh": {
+      "enabled": false,
+      "description": "Blocks SSH keys, known_hosts, and SSH config.",
+      "paths": [
+        "~/.ssh/**"
+      ]
+    },
+    "credentialsAndKeyrings": {
+      "enabled": false,
+      "description": "Blocks GPG keys, cloud/Docker credentials, netrc, password managers, and desktop keyrings.",
+      "paths": [
+        "~/.gnupg/**",
+        "~/.aws/**",
+        "~/.kube/**",
+        "~/.netrc",
+        "~/.docker/config.json",
+        "~/.local/share/keyrings/**",
+        "~/.local/share/kwalletd/**",
+        "~/.config/1Password/**",
+        "~/.config/Bitwarden/**"
+      ]
+    },
+    "browsers": {
+      "enabled": false,
+      "description": "Blocks browser profiles (cookies, logins, session tokens, history).",
+      "paths": [
+        "~/.config/BraveSoftware/**",
+        "~/.config/google-chrome/**",
+        "~/.config/chromium/**",
+        "~/.mozilla/**",
+        "~/.config/vivaldi/**",
+        "~/.config/microsoft-edge/**"
+      ]
+    },
+    "messagingApps": {
+      "enabled": false,
+      "description": "Blocks local databases and tokens for desktop messaging apps.",
+      "paths": [
+        "~/.config/Signal/**",
+        "~/.local/share/TelegramDesktop/**",
+        "~/.config/discord/**",
+        "~/.config/Element/**"
+      ]
+    },
+    "personalFolders": {
+      "enabled": false,
+      "description": "Blocks personal home folders outside your coding workspaces.",
+      "paths": [
+        "~/Documents/**",
+        "~/Downloads/**",
+        "~/Desktop/**",
+        "~/Pictures/**"
+      ]
+    }
+  },
+
+  // Extra paths to audit-deny (`bad-claudy deny <path>`).
+  "extraDenyPaths": []
+}

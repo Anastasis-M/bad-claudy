@@ -1,0 +1,1899 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import getpass
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+VERSION = "0.1.0"
+
+APPARMOR_DIR = Path("/etc/apparmor.d")
+DESKTOP_VENDOR_PROFILE = APPARMOR_DIR / "claude-desktop"
+RESUME_TIMER_UNIT = "bad-claudy-resume"
+NOTIFY_SERVICE_NAME = "bad-claudy-notify.service"
+
+PROFILE_NAMES = {
+    "cli": "bad-claudy-cli",
+    "desktop": "bad-claudy-desktop",
+}
+
+INVALID_PATH_CHARS = set("\r\n\t\"';#{}()`$\x00")
+
+
+def use_color(force_raw: bool = False) -> bool:
+    if force_raw:
+        return False
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("TERM", "") == "dumb":
+        return False
+    return sys.stdout.isatty()
+
+
+def _c(text: str, *codes: str, enabled: bool) -> str:
+    if not enabled or not codes:
+        return text
+    return f"\033[{';'.join(codes)}m{text}\033[0m"
+
+
+def format_profile_for_terminal(profile_text: str, color: bool = True) -> str:
+    """Syntax-highlight an AppArmor profile for interactive terminal output."""
+    if not color:
+        return profile_text
+
+    out: list[str] = []
+    for line in profile_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            out.append("")
+            continue
+        indent = line[: len(line) - len(line.lstrip())]
+        if stripped.startswith("#"):
+            if indent:
+                out.append(indent + _c(stripped, "1", "33", enabled=True))
+            else:
+                out.append(_c(stripped, "2", "36", enabled=True))
+            continue
+        if stripped.startswith(("abi ", "include ", "profile ")) or stripped == "}":
+            out.append(indent + _c(stripped, "1", "36", enabled=True))
+            continue
+        if stripped.startswith("audit deny "):
+            body = stripped[len("audit deny ") :]
+            parts = body.rsplit(" ", 1)
+            if len(parts) == 2:
+                path_part, perm_part = parts
+                out.append(
+                    f"{indent}{_c('audit deny', '1', '31', enabled=True)} "
+                    f"{_c(path_part, '31', enabled=True)} "
+                    f"{_c(perm_part, '2', '31', enabled=True)}"
+                )
+            else:
+                out.append(indent + _c(stripped, "31", enabled=True))
+            continue
+        if stripped.startswith(("network ", "unix ", "signal ", "dbus ", "userns")):
+            kw, *rest = stripped.split(" ", 1)
+            tail = (" " + _c(rest[0], "2", enabled=True)) if rest else ""
+            out.append(f"{indent}{_c(kw, '35', enabled=True)}{tail}")
+            continue
+        m = re.match(r"^(owner\s+)?(\S+)(\s+\S+,)$", stripped)
+        if m:
+            owner_tok, path_part, perm_part = m.group(1) or "", m.group(2), m.group(3)
+            perm_clean = perm_part.strip()
+            perm_codes = ("36",) if perm_clean in ("ix,", "PUx,") else ("2",)
+            owner_fmt = _c(owner_tok, "2", "32", enabled=True) if owner_tok else ""
+            out.append(
+                f"{indent}{owner_fmt}{_c(path_part, '32', enabled=True)}"
+                f"{_c(perm_part, *perm_codes, enabled=True)}"
+            )
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def _fmt_badge(label: str, color: bool) -> str:
+    if label == "OK":
+        return _c("[OK]  ", "1", "32", enabled=color)
+    if label == "WARN":
+        return _c("[WARN]", "1", "33", enabled=color)
+    if label == "FAIL":
+        return _c("[FAIL]", "1", "31", enabled=color)
+    return _c("[INFO]", "1", "36", enabled=color)
+
+
+def _fmt_event_line(ev: dict[str, str], color: bool, compact: bool = False) -> str:
+    st = ev["status"]
+    st_codes = ("1", "31") if st == "DENIED" else ("1", "33")
+    ts = _c(ev["timestamp"], "2", enabled=color)
+    if compact:
+        badge = _c(f"[{st}]", *st_codes, enabled=color)
+        op = _c(f"{ev['operation']}({ev['mask']})", "36", enabled=color)
+        return f"    {ts} {badge} {ev['profile']} {op} {_c(ev['name'], '1', enabled=color)}"
+    badge = _c(f"[{st:7s}]", *st_codes, enabled=color)
+    op = _c(f"op={ev['operation']}({ev['mask']})", "36", enabled=color)
+    comm = _c(f"comm={ev['comm']}", "2", enabled=color)
+    path = _c(f"path={ev['name']}", "1", enabled=color)
+    return f"{ts} {badge} {ev['profile']} {op} {comm} {path}"
+
+
+def resolve_user_home(override_user: str | None = None) -> Path:
+    """Return the target user's home directory, even when run under sudo or systemd."""
+    target_user = override_user or (os.environ.get("SUDO_USER") if os.geteuid() == 0 else None)
+    if target_user:
+        import pwd
+
+        return Path(pwd.getpwnam(target_user).pw_dir)
+    return Path.home()
+
+
+def invoking_username(override_user: str | None = None) -> str:
+    if override_user:
+        return override_user
+    if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+        return os.environ["SUDO_USER"]
+    return getpass.getuser()
+
+
+def default_config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg and os.geteuid() != 0:
+        return Path(xdg) / "bad-claudy"
+    return resolve_user_home() / ".config" / "bad-claudy"
+
+
+def default_config_path() -> Path:
+    return default_config_dir() / "config.jsonc"
+
+
+def default_readme_path() -> Path:
+    return default_config_dir() / "README.md"
+
+
+def repo_root() -> Path:
+    here = Path(__file__).resolve()
+    if (here.parent.parent / "templates" / "default-config.jsonc").exists():
+        return here.parent.parent
+    share_dir = resolve_user_home() / ".local" / "share" / "bad-claudy"
+    if (share_dir / "templates" / "default-config.jsonc").exists():
+        return share_dir
+    return here.parent.parent
+
+
+def expand_tilde(path_str: str, home: Path) -> str:
+    if path_str == "~":
+        return str(home)
+    if path_str.startswith("~/"):
+        return str(home) + path_str[1:]
+    return path_str
+
+
+def validate_path(raw: str, context: str = "path") -> str:
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"Invalid {context}: must be a non-empty string")
+    if raw != raw.strip():
+        raise ValueError(f"Invalid {context} {raw!r}: leading/trailing whitespace not allowed")
+    bad = [ch for ch in raw if ch in INVALID_PATH_CHARS]
+    if bad:
+        raise ValueError(
+            f"Invalid {context} {raw!r}: forbidden character(s) {bad!r} (AppArmor syntax safety)"
+        )
+    if not (raw.startswith("/") or raw == "~" or raw.startswith("~/")):
+        raise ValueError(f"Invalid {context} {raw!r}: must be an absolute path or start with '~/'")
+    return raw
+
+
+def format_aa_path(expanded: str) -> str:
+    if " " in expanded:
+        return f'"{expanded}"'
+    return expanded
+
+
+def collapse_to_tilde(path_str: str, home: Path) -> str:
+    home_s = str(home).rstrip("/")
+    if path_str == home_s:
+        return "~"
+    if path_str.startswith(home_s + "/"):
+        return "~" + path_str[len(home_s) :]
+    return path_str
+
+
+def strip_jsonc(text: str) -> str:
+    """Strip // and /* */ comments and trailing commas without breaking strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    escaped = False
+
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            if i + 1 >= n:
+                raise ValueError("Unterminated /* block comment in config.jsonc")
+            i += 2
+            continue
+
+        out.append(ch)
+        i += 1
+
+    no_comments = "".join(out)
+    result: list[str] = []
+    in_string = False
+    escaped = False
+    m = len(no_comments)
+    i = 0
+    while i < m:
+        ch = no_comments[i]
+        if in_string:
+            result.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_string = True
+            result.append(ch)
+            i += 1
+            continue
+
+        if ch == ",":
+            j = i + 1
+            while j < m and no_comments[j] in " \t\r\n":
+                j += 1
+            if j < m and no_comments[j] in "]}":
+                i += 1
+                continue
+
+        result.append(ch)
+        i += 1
+
+    return "".join(result)
+
+
+def parse_jsonc(text: str) -> dict[str, Any]:
+    cleaned = strip_jsonc(text)
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        raise ValueError("Top-level config.jsonc must be a JSON object")
+    return data
+
+
+def load_config(config_path: Path) -> dict[str, Any]:
+    if not config_path.exists():
+        raise FileNotFoundError(
+            f"Config not found at {config_path}. Run `bad-claudy init` first."
+        )
+    raw = config_path.read_text(encoding="utf-8")
+    try:
+        return parse_jsonc(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"JSONC syntax error in {config_path} at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+        ) from exc
+
+
+def _skip_ws_and_comments(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t\r\n":
+            pos += 1
+        elif ch == "/" and pos + 1 < n and text[pos + 1] == "/":
+            pos += 2
+            while pos < n and text[pos] != "\n":
+                pos += 1
+        elif ch == "/" and pos + 1 < n and text[pos + 1] == "*":
+            pos += 2
+            while pos + 1 < n and not (text[pos] == "*" and text[pos + 1] == "/"):
+                pos += 1
+            pos += 2
+        else:
+            break
+    return pos
+
+
+def _find_jsonc_array_span(text: str, key: str) -> tuple[int, int]:
+    """Find (open_bracket_idx, close_bracket_idx) of a top-level array key in JSONC."""
+    n = len(text)
+    i = 0
+    depth = 0
+    in_string = False
+    escaped = False
+
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+
+        if ch == "{":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            i += 1
+            continue
+
+        if ch == '"' and depth == 1:
+            start = i
+            i += 1
+            esc = False
+            while i < n:
+                c = text[i]
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    break
+                i += 1
+            token = json.loads(text[start : i + 1])
+            i += 1
+            j = _skip_ws_and_comments(text, i)
+            if token == key and j < n and text[j] == ":":
+                k = _skip_ws_and_comments(text, j + 1)
+                if k < n and text[k] == "[":
+                    arr_depth = 0
+                    p = k
+                    in_s = False
+                    esc2 = False
+                    while p < n:
+                        c2 = text[p]
+                        if in_s:
+                            if esc2:
+                                esc2 = False
+                            elif c2 == "\\":
+                                esc2 = True
+                            elif c2 == '"':
+                                in_s = False
+                            p += 1
+                            continue
+                        if c2 == "/" and p + 1 < n and text[p + 1] == "/":
+                            p += 2
+                            while p < n and text[p] != "\n":
+                                p += 1
+                            continue
+                        if c2 == "/" and p + 1 < n and text[p + 1] == "*":
+                            p += 2
+                            while p + 1 < n and not (text[p] == "*" and text[p + 1] == "/"):
+                                p += 1
+                            p += 2
+                            continue
+                        if c2 == '"':
+                            in_s = True
+                        elif c2 == "[":
+                            arr_depth += 1
+                        elif c2 == "]":
+                            arr_depth -= 1
+                            if arr_depth == 0:
+                                return (k, p)
+                        p += 1
+                    raise ValueError(f"Unterminated array for key {key!r}")
+            continue
+
+        if ch == '"':
+            in_string = True
+        i += 1
+
+    raise KeyError(f"Top-level array key {key!r} not found in config.jsonc")
+
+
+def insert_jsonc_array_item(raw_text: str, key: str, item: str) -> str:
+    """Insert a string item into a JSONC array while preserving all comments."""
+    open_idx, close_idx = _find_jsonc_array_span(raw_text, key)
+    inner = raw_text[open_idx + 1 : close_idx]
+    encoded = json.dumps(item)
+
+    stripped_inner = strip_jsonc(inner).strip()
+    if not stripped_inner:
+        replacement = f"\n    {encoded}\n  "
+        return raw_text[: open_idx + 1] + replacement + raw_text[close_idx:]
+
+    lines = inner.splitlines(keepends=True)
+    last_code_idx = -1
+    for idx in range(len(lines) - 1, -1, -1):
+        code_part = strip_jsonc(lines[idx]).strip()
+        if code_part:
+            last_code_idx = idx
+            break
+
+    if last_code_idx == -1:
+        replacement = f"\n    {encoded}\n  "
+        return raw_text[: open_idx + 1] + replacement + raw_text[close_idx:]
+
+    target_line = lines[last_code_idx]
+    code_only = strip_jsonc(target_line).rstrip()
+    if not code_only.endswith(","):
+        in_s = False
+        esc = False
+        comment_start = len(target_line)
+        for p, c in enumerate(target_line):
+            if in_s:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    in_s = False
+            else:
+                if c == '"':
+                    in_s = True
+                elif c == "/" and p + 1 < len(target_line) and target_line[p + 1] in "/*":
+                    comment_start = p
+                    break
+        before_comment = target_line[:comment_start]
+        after_comment = target_line[comment_start:]
+        trimmed = before_comment.rstrip(" \t\r\n")
+        trailing_ws = before_comment[len(trimmed) :]
+        lines[last_code_idx] = trimmed + "," + trailing_ws + after_comment
+
+    indent_match = re.match(r"^([ \t]*)", lines[last_code_idx])
+    indent = indent_match.group(1) if indent_match else "    "
+    if not lines[last_code_idx].endswith("\n"):
+        lines[last_code_idx] += "\n"
+    lines.insert(last_code_idx + 1, f"{indent}{encoded}\n")
+    new_inner = "".join(lines)
+    return raw_text[: open_idx + 1] + new_inner + raw_text[close_idx:]
+
+
+def update_target_mode_in_jsonc(raw_text: str, target_name: str, new_mode: str) -> str:
+    """Update targets.<target_name>.mode in config.jsonc while preserving comments."""
+    if new_mode not in ("complain", "enforce"):
+        raise ValueError(f"Unsupported mode: {new_mode}")
+    pattern = re.compile(
+        rf'("{re.escape(target_name)}"\s*:\s*\{{[^{{}}]{{0,600}}?"mode"\s*:\s*")((?:complain|enforce))(")',
+        re.DOTALL,
+    )
+    updated, count = pattern.subn(rf"\g<1>{new_mode}\g<3>", raw_text, count=1)
+    if count == 0:
+        raise ValueError(f"Could not locate targets.{target_name}.mode in config.jsonc")
+    return updated
+
+
+def _parent_dirs_inside_home(expanded_path: str, home: Path) -> list[str]:
+    home_s = str(home).rstrip("/")
+    if not expanded_path.startswith(home_s + "/"):
+        return []
+    clean = expanded_path
+    for suffix in ("/**", "/*", "/"):
+        while clean.endswith(suffix):
+            clean = clean[: -len(suffix)]
+    rel = clean[len(home_s) + 1 :]
+    if not rel:
+        return []
+    parts = [p for p in rel.split("/") if p and "*" not in p and "?" not in p and "[" not in p]
+    parents: list[str] = []
+    cur = home_s
+    for part in parts[:-1]:
+        cur = f"{cur}/{part}"
+        parents.append(cur + "/")
+    return parents
+
+
+def generate_profile(
+    config: dict[str, Any],
+    target_name: str,
+    home: Path,
+    mode_override: str | None = None,
+) -> str:
+    """Compile a single AppArmor 4.0 profile from config for target ('cli' or 'desktop')."""
+    targets = config.get("targets", {})
+    if target_name not in targets:
+        raise KeyError(f"Unknown target {target_name!r}")
+    tcfg = targets[target_name]
+
+    mode = mode_override or tcfg.get("mode", "complain")
+    if mode not in ("complain", "enforce"):
+        raise ValueError(f"Target {target_name!r} has invalid mode {mode!r} (use 'complain' or 'enforce')")
+
+    child_policy = tcfg.get("childPolicy", "inherit")
+    if child_policy not in ("inherit", "unconfined"):
+        raise ValueError(
+            f"Target {target_name!r} has invalid childPolicy {child_policy!r} (use 'inherit' or 'unconfined')"
+        )
+    exec_perm = "ix" if child_policy == "inherit" else "PUx"
+
+    binary_glob_raw = validate_path(tcfg["binaryGlob"], f"targets.{target_name}.binaryGlob")
+    binary_glob = expand_tilde(binary_glob_raw, home)
+
+    profile_name = PROFILE_NAMES[target_name]
+    flags = "attach_disconnected,complain" if mode == "complain" else "attach_disconnected"
+
+    home_policy = config.get("homePolicy", "allow")
+    if home_policy not in ("allow", "allowlist"):
+        raise ValueError(f"Invalid homePolicy {home_policy!r} (use 'allow' or 'allowlist')")
+
+    allow_paths = [
+        expand_tilde(validate_path(p, "allowPaths entry"), home)
+        for p in config.get("allowPaths", [])
+    ]
+    dev_caches = [
+        expand_tilde(validate_path(p, "devToolCaches entry"), home)
+        for p in config.get("devToolCaches", [])
+    ]
+
+    deny_groups = config.get("denyGroups", {})
+    proc_snooping_cfg = deny_groups.get("processSnooping", {})
+    proc_snooping_enabled = bool(proc_snooping_cfg.get("enabled", True))
+
+    extra_deny = [
+        expand_tilde(validate_path(p, "extraDenyPaths entry"), home)
+        for p in config.get("extraDenyPaths", [])
+    ]
+
+    lines: list[str] = [
+        f"# Generated by bad-claudy v{VERSION}. Edit ~/.config/bad-claudy/config.jsonc and run: bad-claudy apply",
+        f"# Target: {target_name} | Mode: {mode} | Child policy: {child_policy}",
+        "",
+        "abi <abi/4.0>,",
+        "include <tunables/global>",
+        "",
+        f"profile {profile_name} {format_aa_path(binary_glob)} flags=({flags}) {{",
+        "  include <abstractions/base>",
+        "  include <abstractions/nameservice>",
+        "  include <abstractions/ssl_certs>",
+    ]
+
+    if target_name == "desktop":
+        lines.extend(
+            [
+                "",
+                "  include <abstractions/fonts>",
+                "  include <abstractions/freedesktop.org>",
+                "  include <abstractions/wayland>",
+                "  include <abstractions/X>",
+                "  include <abstractions/dbus-session-strict>",
+                "  include <abstractions/audio>",
+                "  include <abstractions/mesa>",
+                "  include <abstractions/vulkan>",
+                "  include <abstractions/dri-common>",
+                "  dbus,",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "  network inet stream,",
+            "  network inet dgram,",
+            "  network inet6 stream,",
+            "  network inet6 dgram,",
+            "  network unix stream,",
+            "  network unix dgram,",
+            "  network netlink raw,",
+            "  unix (send, receive, connect, bind, listen, accept, getattr, setattr, getopt, setopt, shutdown),",
+            f"  signal (send, receive) peer={profile_name},",
+            "  signal (receive) peer=unconfined,",
+            "  userns,",
+            "",
+            "  /usr/** r,",
+            "  /lib/** r,",
+            "  /lib64/** r,",
+            "  /etc/** r,",
+            "  /opt/** r,",
+            "  /var/lib/** r,",
+            "  /var/cache/** r,",
+            "  /sys/** r,",
+            "  /tmp/** rwk,",
+            "  /var/tmp/** rwk,",
+            "  /run/user/[0-9]*/** rwk,",
+            "  /dev/null rw,",
+            "  /dev/zero r,",
+            "  /dev/urandom r,",
+            "  /dev/random r,",
+            "  /dev/tty rw,",
+            "  /dev/ptmx rw,",
+            "  /dev/pts/** rw,",
+            "  /dev/shm/** rwk,",
+            "  /dev/fd/** rw,",
+        ]
+    )
+
+    if target_name == "desktop":
+        lines.extend(
+            [
+                "  /dev/dri/** rw,",
+                "  /usr/lib/claude-desktop/** mr,",
+                f"  /usr/lib/claude-desktop/** {exec_perm},",
+                f"  owner {format_aa_path(str(home) + '/.config/Claude/**')} rwk,",
+                f"  owner {format_aa_path(str(home) + '/.config/Claude/')} r,",
+                f"  owner {format_aa_path(str(home) + '/.config/fontconfig/**')} r,",
+                f"  owner {format_aa_path(str(home) + '/.Xauthority')} r,",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            f"  {format_aa_path(binary_glob)} mr,",
+            f"  {format_aa_path(binary_glob)} ix,",
+            "",
+            f"  /usr/bin/** {exec_perm},",
+            f"  /bin/** {exec_perm},",
+            f"  /usr/sbin/** {exec_perm},",
+            f"  /usr/local/bin/** {exec_perm},",
+            f"  /usr/lib/** {exec_perm},",
+            f"  /usr/libexec/** {exec_perm},",
+            f"  /opt/** {exec_perm},",
+            "",
+            "  owner @{PROC}/@{pid}/** r,",
+            "  owner @{PROC}/@{pid}/fd/** rw,",
+            "  owner @{PROC}/@{pid}/oom_score_adj w,",
+            "  owner @{PROC}/@{pid}/coredump_filter rw,",
+            "  @{PROC}/self/** r,",
+            "  @{PROC}/thread-self/** r,",
+            "  @{PROC}/stat r,",
+            "  @{PROC}/meminfo r,",
+            "  @{PROC}/cpuinfo r,",
+            "  @{PROC}/uptime r,",
+            "  @{PROC}/loadavg r,",
+            "  @{PROC}/filesystems r,",
+            "  @{PROC}/version r,",
+            "  @{PROC}/sys/kernel/** r,",
+            "  @{PROC}/sys/fs/** r,",
+            "  @{PROC}/sys/net/** r,",
+            "  @{PROC}/sys/vm/** r,",
+            "  @{PROC}/net/route r,",
+            "  @{PROC}/net/if_inet6 r,",
+            "  @{PROC}/net/ipv6_route r,",
+        ]
+    )
+
+    if not proc_snooping_enabled:
+        for p in proc_snooping_cfg.get("paths", []):
+            ep = expand_tilde(validate_path(p, "processSnooping path"), home)
+            lines.append(f"  {format_aa_path(ep)} r,")
+
+    lines.extend(
+        [
+            "",
+            f"  owner {format_aa_path(str(home) + '/')} r,",
+        ]
+    )
+
+    if home_policy == "allow":
+        lines.append(f"  owner {format_aa_path(str(home) + '/**')} mrwk,")
+        lines.append(f"  owner {format_aa_path(str(home) + '/**')} {exec_perm},")
+        home_prefix = str(home).rstrip("/") + "/"
+        extra_non_home = [p for p in allow_paths if not p.startswith(home_prefix) and p != str(home)]
+        for p in extra_non_home:
+            if p.endswith("/**"):
+                lines.append(f"  {format_aa_path(p)} mrwk,")
+                lines.append(f"  {format_aa_path(p[:-2])} r,")
+                lines.append(f"  {format_aa_path(p)} {exec_perm},")
+            else:
+                lines.append(f"  {format_aa_path(p)} rwk,")
+    else:
+        parents_seen: set[str] = set()
+        for p in allow_paths + dev_caches:
+            for parent in _parent_dirs_inside_home(p, home):
+                if parent not in parents_seen:
+                    parents_seen.add(parent)
+                    lines.append(f"  owner {format_aa_path(parent)} r,")
+
+        for p in allow_paths + dev_caches:
+            if p.endswith("/**"):
+                lines.append(f"  owner {format_aa_path(p)} mrwk,")
+                base_dir = p[:-2]
+                lines.append(f"  owner {format_aa_path(base_dir)} r,")
+                lines.append(f"  owner {format_aa_path(p)} {exec_perm},")
+            else:
+                lines.append(f"  owner {format_aa_path(p)} rwk,")
+
+    lines.append("")
+    for gname, gcfg in deny_groups.items():
+        if not isinstance(gcfg, dict) or not gcfg.get("enabled", False):
+            continue
+        if gcfg.get("mode") == "proc_self_only":
+            continue
+        lines.append(f"  # {gname}")
+        for raw_p in gcfg.get("paths", []):
+            ep = expand_tilde(validate_path(raw_p, f"denyGroups.{gname}.paths"), home)
+            lines.append(f"  audit deny {format_aa_path(ep)} rwlkmx,")
+
+    for ep in extra_deny:
+        lines.append(f"  audit deny {format_aa_path(ep)} rwlkmx,")
+
+    lines.extend(["}", ""])
+    return "\n".join(lines)
+
+
+def validate_profile_syntax(profile_text: str) -> tuple[bool, str]:
+    """Verify AppArmor syntax using `apparmor_parser --preprocess` (no root required)."""
+    parser = shutil.which("apparmor_parser") or "/usr/sbin/apparmor_parser"
+    if not Path(parser).exists():
+        return (False, "apparmor_parser not found")
+    with tempfile.NamedTemporaryFile("w", suffix=".aa", delete=False, encoding="utf-8") as tmp:
+        tmp.write(profile_text)
+        tmp_path = tmp.name
+    try:
+        proc = subprocess.run(
+            [parser, "--preprocess", tmp_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return (False, (proc.stderr or proc.stdout).strip())
+        return (True, "ok")
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _mode_from_profile_file(path: Path) -> str:
+    try:
+        head = path.read_text(encoding="utf-8")[:1024]
+    except OSError:
+        return "loaded"
+    m = re.search(r"flags=\(([^)]*)\)", head)
+    if m and "complain" in m.group(1):
+        return "complain"
+    return "enforce"
+
+
+def get_kernel_profile_modes() -> dict[str, str]:
+    """Read active AppArmor profile modes without requiring sudo when possible."""
+    modes: dict[str, str] = {}
+    profiles_file = Path("/sys/kernel/security/apparmor/profiles")
+    try:
+        text = profiles_file.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            m = re.match(r"^(\S+)\s+\((\w+)\)$", line.strip())
+            if m and m.group(1) in PROFILE_NAMES.values():
+                modes[m.group(1)] = m.group(2)
+        return modes
+    except OSError:
+        pass
+
+    aa_status = shutil.which("aa-status") or "/usr/sbin/aa-status"
+    if Path(aa_status).exists():
+        proc = subprocess.run(
+            [aa_status, "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            try:
+                data = json.loads(proc.stdout)
+                for pname, pmode in data.get("profiles", {}).items():
+                    if pname in PROFILE_NAMES.values():
+                        modes[pname] = pmode
+                if modes:
+                    return modes
+            except json.JSONDecodeError:
+                pass
+
+    # Non-root fallback: derive current boot load state from kernel AppArmor STATUS events
+    if shutil.which("journalctl"):
+        proc = subprocess.run(
+            ["journalctl", "-k", "-b", "--no-pager"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            latest_op: dict[str, str] = {}
+            status_re = re.compile(
+                r'apparmor="STATUS"\s+operation="(profile_(?:load|replace|remove))".*?\bname="(bad-claudy-(?:cli|desktop))"'
+            )
+            for line in proc.stdout.splitlines():
+                if 'apparmor="STATUS"' not in line or "bad-claudy-" not in line:
+                    continue
+                m = status_re.search(line)
+                if m:
+                    latest_op[m.group(2)] = m.group(1)
+            for pname, op in latest_op.items():
+                if op in ("profile_load", "profile_replace"):
+                    modes[pname] = _mode_from_profile_file(APPARMOR_DIR / pname)
+    return modes
+
+
+AA_LOG_RE = re.compile(
+    r'apparmor="(?P<status>DENIED|ALLOWED|AUDIT)".*?'
+    r'operation="(?P<op>[^"]+)".*?'
+    r'profile="(?P<profile>bad-claudy-(?:cli|desktop))"'
+)
+
+
+def _decode_audit_field(line: str, field: str) -> str:
+    quoted = re.search(rf'\b{field}="([^"]*)"', line)
+    if quoted:
+        return quoted.group(1)
+    hex_m = re.search(rf"\b{field}=([0-9A-Fa-f]{{2,}})\b", line)
+    if hex_m and len(hex_m.group(1)) % 2 == 0:
+        try:
+            return bytes.fromhex(hex_m.group(1)).decode("utf-8", errors="replace")
+        except ValueError:
+            pass
+    return ""
+
+
+def parse_aa_log_line(line: str) -> dict[str, str] | None:
+    if "bad-claudy-" not in line or "apparmor=" not in line:
+        return None
+    m = AA_LOG_RE.search(line)
+    if not m:
+        return None
+    name = _decode_audit_field(line, "name") or "(none)"
+    mask = _decode_audit_field(line, "requested_mask")
+    comm = _decode_audit_field(line, "comm")
+    ts_m = re.match(r"^(\S+)", line)
+    return {
+        "timestamp": ts_m.group(1) if ts_m else "",
+        "status": m.group("status"),
+        "operation": m.group("op"),
+        "profile": m.group("profile"),
+        "name": name,
+        "mask": mask,
+        "comm": comm,
+        "raw": line.strip(),
+    }
+
+
+def fetch_recent_events(since: str = "24 hours ago", limit: int = 50) -> list[dict[str, str]]:
+    events: list[dict[str, str]] = []
+    if shutil.which("journalctl"):
+        proc = subprocess.run(
+            ["journalctl", "-k", "--no-pager", "-o", "short-iso", "--since", since],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                ev = parse_aa_log_line(line)
+                if ev:
+                    events.append(ev)
+            return events[-limit:]
+    for log_path in (Path("/var/log/audit/audit.log"), Path("/var/log/syslog")):
+        if log_path.exists():
+            try:
+                for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ev = parse_aa_log_line(line)
+                    if ev:
+                        events.append(ev)
+            except OSError:
+                continue
+            return events[-limit:]
+    return events
+
+
+def send_desktop_notification(title: str, body: str, urgency: int = 1) -> tuple[bool, str]:
+    """Send a native desktop notification (KDE/GNOME/XFCE) via gdbus or notify-send."""
+    gdbus = shutil.which("gdbus")
+    if gdbus:
+        proc = subprocess.run(
+            [
+                gdbus,
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.Notify",
+                "bad-claudy",
+                "0",
+                "security-high",
+                title,
+                body,
+                "[]",
+                f"{{'urgency': <byte {urgency}>}}",
+                "7000",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return (True, "gdbus")
+        err = (proc.stderr or proc.stdout).strip()
+        if not shutil.which("notify-send"):
+            return (False, err)
+
+    notify_send = shutil.which("notify-send")
+    if notify_send:
+        urg_str = {0: "low", 1: "normal", 2: "critical"}.get(urgency, "normal")
+        proc = subprocess.run(
+            [notify_send, "-a", "bad-claudy", "-i", "security-high", "-u", urg_str, title, body],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return (True, "notify-send")
+        return (False, (proc.stderr or proc.stdout).strip())
+
+    return (False, "Neither gdbus nor notify-send is installed")
+
+
+def _is_muted_path(path: str, mute_patterns: list[str], home: Path) -> bool:
+    for pat in mute_patterns:
+        expanded = expand_tilde(pat, home)
+        if path == expanded or fnmatch.fnmatch(path, expanded):
+            return True
+    return False
+
+
+def run_notify_daemon(config_path: Path) -> int:
+    """Stream kernel AppArmor events for bad-claudy profiles and emit notifications."""
+    home = resolve_user_home()
+    cfg = load_config(config_path) if config_path.exists() else {}
+    ncfg = cfg.get("notifications", {})
+    dedupe_sec = float(ncfg.get("dedupeWindowSeconds", 10))
+    notify_complain = bool(ncfg.get("notifyInComplainMode", True))
+    mute_paths = [str(p) for p in ncfg.get("mutePaths", [])]
+
+    if not shutil.which("journalctl"):
+        print("bad-claudy notify daemon requires journalctl", file=sys.stderr)
+        return 1
+
+    last_sent: dict[tuple[str, str, str], float] = {}
+    proc = subprocess.Popen(
+        ["journalctl", "-k", "-f", "-n", "0", "-o", "short-iso"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+    def _handle_sig(_sig: int, _frame: Any) -> None:
+        proc.terminate()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        ev = parse_aa_log_line(line)
+        if not ev:
+            continue
+        if ev["status"] == "ALLOWED" and not notify_complain:
+            continue
+        if mute_paths and _is_muted_path(ev["name"], mute_paths, home):
+            continue
+
+        key = (ev["profile"], ev["status"], ev["name"])
+        now = time.monotonic()
+        if now - last_sent.get(key, 0.0) < dedupe_sec:
+            continue
+        last_sent[key] = now
+
+        target_label = "CLI" if ev["profile"].endswith("-cli") else "Desktop"
+        if ev["status"] == "DENIED":
+            title = f"bad-claudy ({target_label}): Blocked"
+            urgency = 2
+        else:
+            title = f"bad-claudy ({target_label}): Would block (complain)"
+            urgency = 1
+
+        mask_part = f" [{ev['mask']}]" if ev["mask"] else ""
+        comm_part = f" via {ev['comm']}" if ev["comm"] else ""
+        body = f"{ev['operation']}{mask_part} {ev['name']}{comm_part}\nRun: bad-claudy logs"
+        send_desktop_notification(title, body, urgency=urgency)
+
+    return proc.wait()
+
+
+def _run_sudo(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    if os.geteuid() == 0:
+        return subprocess.run(cmd, text=True, check=False)
+    return subprocess.run(["sudo", *cmd], text=True, check=False)
+
+
+def _apply_targets(
+    config: dict[str, Any],
+    home: Path,
+    mode_override: str | None = None,
+    only_target: str | None = None,
+) -> int:
+    targets = config.get("targets", {})
+    selected = [only_target] if only_target else list(PROFILE_NAMES.keys())
+
+    to_install: list[tuple[str, Path, str, bool]] = []
+    to_unload: list[tuple[str, Path]] = []
+
+    for tname in selected:
+        tcfg = targets.get(tname, {})
+        pname = PROFILE_NAMES[tname]
+        dest = APPARMOR_DIR / pname
+        if not tcfg.get("enabled", False):
+            to_unload.append((tname, dest))
+            continue
+        profile_text = generate_profile(config, tname, home, mode_override=mode_override)
+        ok, msg = validate_profile_syntax(profile_text)
+        if not ok:
+            print(f"[ERROR] AppArmor syntax check failed for {tname}:\n{msg}", file=sys.stderr)
+            return 1
+        divert_vendor = (
+            tname == "desktop"
+            and bool(tcfg.get("protectAgainstAptReset", True))
+            and DESKTOP_VENDOR_PROFILE.exists()
+        )
+        to_install.append((tname, dest, profile_text, divert_vendor))
+
+    if not to_install and not any(dest.exists() for _, dest in to_unload):
+        print("No enabled targets to apply.")
+        return 0
+
+    parser = shutil.which("apparmor_parser") or "/usr/sbin/apparmor_parser"
+
+    for tname, dest, profile_text, divert_vendor in to_install:
+        if divert_vendor and shutil.which("dpkg-divert"):
+            check = subprocess.run(
+                ["dpkg-divert", "--list", str(DESKTOP_VENDOR_PROFILE)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if str(DESKTOP_VENDOR_PROFILE) not in check.stdout:
+                print(
+                    f"Diverting vendor profile {DESKTOP_VENDOR_PROFILE} to protect against APT resets..."
+                )
+                div_dest = APPARMOR_DIR / "disable" / "claude-desktop.vendor-unconfined"
+                _run_sudo(["mkdir", "-p", str(APPARMOR_DIR / "disable")])
+                _run_sudo(
+                    [
+                        "dpkg-divert",
+                        "--local",
+                        "--rename",
+                        "--divert",
+                        str(div_dest),
+                        "--add",
+                        str(DESKTOP_VENDOR_PROFILE),
+                    ]
+                )
+                _run_sudo([parser, "-R", str(div_dest)])
+
+        with tempfile.NamedTemporaryFile("w", suffix=".aa", delete=False, encoding="utf-8") as tmp:
+            tmp.write(profile_text)
+            tmp_path = tmp.name
+        try:
+            r1 = _run_sudo(["install", "-m", "0644", tmp_path, str(dest)])
+            if r1.returncode != 0:
+                print(f"[ERROR] Failed to install {dest}", file=sys.stderr)
+                return r1.returncode
+            r2 = _run_sudo([parser, "-r", str(dest)])
+            if r2.returncode != 0:
+                print(f"[ERROR] Failed to load {dest} into AppArmor", file=sys.stderr)
+                return r2.returncode
+            eff_mode = mode_override or targets[tname].get("mode", "complain")
+            print(f"[OK] Loaded {PROFILE_NAMES[tname]} ({eff_mode}) -> {dest}")
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    for tname, dest in to_unload:
+        if dest.exists():
+            _run_sudo([parser, "-R", str(dest)])
+            _run_sudo(["rm", "-f", str(dest)])
+            print(f"[OK] Unloaded disabled target {PROFILE_NAMES[tname]}")
+
+    return 0
+
+
+def _stop_resume_timer() -> None:
+    if not shutil.which("systemctl"):
+        return
+    check = subprocess.run(
+        ["systemctl", "is-active", f"{RESUME_TIMER_UNIT}.timer"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if check.stdout.strip() in ("active", "activating"):
+        _run_sudo(["systemctl", "stop", f"{RESUME_TIMER_UNIT}.timer"])
+
+
+def _get_resume_timer_remaining() -> str | None:
+    if not shutil.which("systemctl"):
+        return None
+    check = subprocess.run(
+        ["systemctl", "is-active", f"{RESUME_TIMER_UNIT}.timer"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if check.stdout.strip() != "active":
+        return None
+    proc = subprocess.run(
+        [
+            "systemctl",
+            "show",
+            f"{RESUME_TIMER_UNIT}.timer",
+            "-p",
+            "NextElapseUSecRealtime",
+            "--value",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw = proc.stdout.strip()
+    return raw or "active"
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    home = resolve_user_home()
+    cfg_dir = default_config_dir()
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    readme_dest = default_readme_path()
+
+    if cfg_path.exists() and not args.force:
+        print(f"Config already exists at {cfg_path} (use --force to overwrite).")
+        return 0
+
+    src_root = repo_root()
+    tmpl = src_root / "templates" / "default-config.jsonc"
+    if not tmpl.exists():
+        print(f"[ERROR] Default config template not found at {tmpl}", file=sys.stderr)
+        return 1
+
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    text = tmpl.read_text(encoding="utf-8")
+
+    if Path("/usr/lib/claude-desktop/claude-desktop").exists():
+        text = re.sub(
+            r'("desktop"\s*:\s*\{[^{}]{0,200}?"enabled"\s*:\s*)false',
+            r"\g<1>true",
+            text,
+            count=1,
+            flags=re.DOTALL,
+        )
+
+    cfg_path.write_text(text, encoding="utf-8")
+    print(f"[OK] Created config: {cfg_path}")
+
+    src_readme = src_root / "README.md"
+    if src_readme.exists():
+        shutil.copy2(src_readme, readme_dest)
+        print(f"[OK] Installed docs: {readme_dest}")
+
+    print("\nNext steps (nothing is enforced yet):")
+    print("  1. bad-claudy doctor      # verify AppArmor, journalctl, and notifications")
+    print("  2. bad-claudy explain     # review active rules in plain English")
+    print("  3. bad-claudy preview     # inspect the exact generated AppArmor profile(s)")
+    print("  4. bad-claudy apply       # load in complain mode first (blocks nothing)")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    home = resolve_user_home()
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    color = use_color()
+    print(_c(f"bad-claudy v{VERSION} — Environment Check", "1", "36", enabled=color) + "\n")
+
+    aa_enabled = Path("/sys/module/apparmor/parameters/enabled")
+    if aa_enabled.exists() and aa_enabled.read_text(encoding="utf-8").strip() == "Y":
+        print(f"  {_fmt_badge('OK', color)} AppArmor kernel module is enabled")
+    else:
+        print(f"  {_fmt_badge('FAIL', color)} AppArmor kernel module is NOT enabled")
+
+    parser = shutil.which("apparmor_parser") or "/usr/sbin/apparmor_parser"
+    if Path(parser).exists():
+        v = subprocess.run([parser, "--version"], capture_output=True, text=True, check=False)
+        first = (v.stdout or "").splitlines()[0] if v.stdout else parser
+        print(f"  {_fmt_badge('OK', color)} {first}")
+    else:
+        print(f"  {_fmt_badge('FAIL', color)} apparmor_parser not found (install package: apparmor)")
+
+    if shutil.which("journalctl"):
+        j = subprocess.run(
+            ["journalctl", "-k", "-n", "1", "--no-pager"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if j.returncode == 0:
+            print(f"  {_fmt_badge('OK', color)} journalctl -k readable without sudo (logs & notifications ready)")
+        else:
+            print(
+                f"  {_fmt_badge('WARN', color)} journalctl -k not readable by current user "
+                "(add yourself to `systemd-journal` or `adm` group)"
+            )
+    else:
+        print(f"  {_fmt_badge('WARN', color)} journalctl not found")
+
+    if shutil.which("gdbus"):
+        print(f"  {_fmt_badge('OK', color)} gdbus available (native KDE/GNOME/XFCE D-Bus notifications)")
+    elif shutil.which("notify-send"):
+        print(f"  {_fmt_badge('OK', color)} notify-send available (desktop notifications)")
+    else:
+        print(f"  {_fmt_badge('WARN', color)} Neither gdbus nor notify-send found (desktop notifications unavailable)")
+
+    if shutil.which("systemd-run"):
+        print(f"  {_fmt_badge('OK', color)} systemd-run available (timed auto-resume pauses supported)")
+    else:
+        print(f"  {_fmt_badge('WARN', color)} systemd-run not found (only manual pauses supported)")
+
+    cli_versions = sorted((home / ".local" / "share" / "claude" / "versions").glob("*"))
+    if cli_versions:
+        print(
+            f"  {_fmt_badge('OK', color)} Claude Code CLI found "
+            f"({len(cli_versions)} version(s), latest: {cli_versions[-1].name})"
+        )
+    else:
+        print(f"  {_fmt_badge('INFO', color)} No Claude Code CLI binaries found under ~/.local/share/claude/versions/")
+
+    if Path("/usr/lib/claude-desktop/claude-desktop").exists():
+        print(f"  {_fmt_badge('OK', color)} Claude Desktop found at /usr/lib/claude-desktop/claude-desktop")
+    else:
+        print(f"  {_fmt_badge('INFO', color)} Claude Desktop not installed at /usr/lib/claude-desktop/claude-desktop")
+
+    if cfg_path.exists():
+        try:
+            cfg = load_config(cfg_path)
+            print(f"  {_fmt_badge('OK', color)} Config valid: {cfg_path}")
+            for tname, tcfg in cfg.get("targets", {}).items():
+                if tcfg.get("enabled"):
+                    profile_text = generate_profile(cfg, tname, home)
+                    ok, msg = validate_profile_syntax(profile_text)
+                    if ok:
+                        print(
+                            f"  {_fmt_badge('OK', color)} Generated profile for '{tname}' "
+                            "passed apparmor_parser syntax check"
+                        )
+                    else:
+                        print(f"  {_fmt_badge('FAIL', color)} Generated profile for '{tname}' syntax error: {msg}")
+        except Exception as exc:
+            print(f"  {_fmt_badge('FAIL', color)} Config error: {exc}")
+    else:
+        print(f"  {_fmt_badge('INFO', color)} Config not initialized yet ({cfg_path}). Run: bad-claudy init")
+
+    return 0
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    home = resolve_user_home()
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    cfg = load_config(cfg_path)
+    color = use_color()
+
+    print(f"{_c('Config:', '1', enabled=color)} {cfg_path}")
+    print(f"{_c('Docs:  ', '1', enabled=color)} {default_readme_path()}\n")
+
+    print(_c("Targets", "1", "36", enabled=color))
+    for tname, tcfg in cfg.get("targets", {}).items():
+        enabled = bool(tcfg.get("enabled"))
+        state = _c("ENABLED ", "1", "32", enabled=color) if enabled else _c("disabled", "2", enabled=color)
+        mode = tcfg.get("mode", "?")
+        mode_fmt = _c(mode, "32" if mode == "enforce" else "33", enabled=color)
+        print(
+            f"  - {_c(f'{tname:8s}', '1', enabled=color)}: {state} | mode={mode_fmt} "
+            f"| childPolicy={tcfg.get('childPolicy')} | binary={_c(str(tcfg.get('binaryGlob')), '2', enabled=color)}"
+        )
+
+    home_policy = cfg.get("homePolicy", "allow")
+    print(f"\n{_c('Home policy:', '1', '36', enabled=color)} {_c(home_policy, '1', enabled=color)}")
+    if home_policy == "allow":
+        print(
+            "  "
+            + _c("~/** is allowed by default; every enabled denyGroup and extraDenyPaths overrides it.", "2", enabled=color)
+        )
+    else:
+        print("  Allowlist mode — only paths below are accessible inside ~:")
+        for p in cfg.get("allowPaths", []):
+            print(f"  {_c('+', '32', enabled=color)} {p}  {_c('->', '2', enabled=color)}  {expand_tilde(p, home)}")
+        print(f"\n{_c('Dev tool caches (allowed inside ~)', '1', '36', enabled=color)}")
+        for p in cfg.get("devToolCaches", []):
+            print(f"  {_c('+', '32', enabled=color)} {p}")
+
+    print(f"\n{_c('Deny groups (blocked + logged + notified)', '1', '36', enabled=color)}")
+    for gname, gcfg in cfg.get("denyGroups", {}).items():
+        enabled = bool(gcfg.get("enabled", False))
+        badge = _c("[ON ]", "1", "32", enabled=color) if enabled else _c("[OFF]", "2", enabled=color)
+        name_fmt = _c(gname, "1", enabled=color) if enabled else _c(gname, "2", enabled=color)
+        desc = _c(gcfg.get("description", ""), "2", enabled=color)
+        print(f"  {badge} {name_fmt}: {desc}")
+        path_codes = ("31",) if enabled else ("2",)
+        for p in gcfg.get("paths", []):
+            print(f"        {_c('- ' + p, *path_codes, enabled=color)}")
+
+    extra = cfg.get("extraDenyPaths", [])
+    if extra:
+        print(f"\n{_c('Extra deny paths', '1', '36', enabled=color)}")
+        for p in extra:
+            print(f"  {_c('- ' + p, '31', enabled=color)}")
+
+    mute = cfg.get("notifications", {}).get("mutePaths", [])
+    if mute:
+        print(f"\n{_c('Muted from desktop popups (still blocked + logged)', '1', '36', enabled=color)}")
+        for p in mute:
+            print(f"  {_c('~ ' + p, '33', enabled=color)}")
+    return 0
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    home = resolve_user_home()
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    cfg = load_config(cfg_path)
+    color = use_color(force_raw=getattr(args, "raw", False))
+    targets = [args.target] if args.target else [
+        t for t, tc in cfg.get("targets", {}).items() if tc.get("enabled", False)
+    ]
+    if not targets:
+        print("No enabled targets in config. Pass `cli` or `desktop` explicitly to preview one.")
+        return 0
+    for tname in targets:
+        tcfg = cfg.get("targets", {}).get(tname, {})
+        mode = args.mode or tcfg.get("mode", "complain")
+        text = generate_profile(cfg, tname, home, mode_override=args.mode)
+        ok, msg = validate_profile_syntax(text)
+        if color:
+            mode_badge = _c(mode.upper(), "1", "32" if mode == "enforce" else "33", enabled=True)
+            header = (
+                f"── {_c(tname, '1', '36', enabled=True)} "
+                f"({_c(PROFILE_NAMES[tname], '2', enabled=True)}) · "
+                f"{mode_badge} · childPolicy={tcfg.get('childPolicy', 'inherit')} ──"
+            )
+            print(header)
+            print(format_profile_for_terminal(text, color=True))
+            if ok:
+                print(_c(f"✓ Syntax check [{tname}]: VALID (apparmor_parser --preprocess passed)\n", "1", "32", enabled=True))
+            else:
+                print(_c(f"✗ Syntax check [{tname}]: SYNTAX ERROR: {msg}\n", "1", "31", enabled=True))
+        else:
+            print(text)
+            status = "VALID (apparmor_parser --preprocess passed)" if ok else f"SYNTAX ERROR: {msg}"
+            print(f"# Syntax check [{tname}]: {status}\n")
+    return 0
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    home = resolve_user_home()
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    cfg = load_config(cfg_path)
+    _stop_resume_timer()
+    return _apply_targets(cfg, home, only_target=args.target)
+
+
+def cmd_mode(args: argparse.Namespace, new_mode: str) -> int:
+    home = resolve_user_home()
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    cfg = load_config(cfg_path)
+    raw = cfg_path.read_text(encoding="utf-8")
+
+    targets = [args.target] if args.target else [
+        t for t, tc in cfg.get("targets", {}).items() if tc.get("enabled", False)
+    ]
+    if not targets:
+        print("No enabled targets in config.")
+        return 1
+
+    for tname in targets:
+        raw = update_target_mode_in_jsonc(raw, tname, new_mode)
+    cfg_path.write_text(raw, encoding="utf-8")
+    print(f"[OK] Updated config.jsonc mode -> {new_mode} for: {', '.join(targets)}")
+
+    updated_cfg = load_config(cfg_path)
+    _stop_resume_timer()
+    return _apply_targets(updated_cfg, home, only_target=args.target)
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    home = resolve_user_home()
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    cfg = load_config(cfg_path)
+
+    enabled = [t for t, tc in cfg.get("targets", {}).items() if tc.get("enabled", False)]
+    if not enabled:
+        print("No enabled targets to pause.")
+        return 0
+
+    rc = _apply_targets(cfg, home, mode_override="complain")
+    if rc != 0:
+        return rc
+
+    _stop_resume_timer()
+    if args.until_resume:
+        print("\n[PAUSED] Switched to complain mode indefinitely (nothing blocked, no restart needed).")
+        print("Run `bad-claudy resume` when ready to re-enforce.")
+        return 0
+
+    duration = args.duration or cfg.get("defaultPauseDuration", "30m")
+    if not re.match(r"^[0-9]+[smhd]$", duration):
+        print(
+            f"[ERROR] Invalid duration {duration!r}. Use formats like 10m, 30m, 2h, 1d.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if shutil.which("systemd-run"):
+        self_bin = str(Path(__file__).resolve())
+        user_name = invoking_username(getattr(args, "user", None))
+        r = _run_sudo(
+            [
+                "systemd-run",
+                f"--unit={RESUME_TIMER_UNIT}",
+                f"--on-active={duration}",
+                "--description=Auto-resume bad-claudy AppArmor enforcement",
+                self_bin,
+                "--user",
+                user_name,
+                "--config",
+                str(cfg_path),
+                "_resume-now",
+            ]
+        )
+        if r.returncode == 0:
+            print(
+                f"\n[PAUSED] Switched live sessions to complain mode for {duration}.\n"
+                f"Enforcement will resume automatically (or run `bad-claudy resume` early)."
+            )
+            return 0
+        print("[WARN] Could not schedule systemd auto-resume timer; paused until manual resume.")
+    else:
+        print("[WARN] systemd-run unavailable; paused until you run `bad-claudy resume`.")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    home = resolve_user_home(getattr(args, "user", None))
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    cfg = load_config(cfg_path)
+    _stop_resume_timer()
+    rc = _apply_targets(cfg, home, mode_override="enforce")
+    if rc == 0:
+        print("\n[RESUMED] Live sessions are back in enforce mode.")
+    return rc
+
+
+def cmd_off(args: argparse.Namespace) -> int:
+    _stop_resume_timer()
+    parser = shutil.which("apparmor_parser") or "/usr/sbin/apparmor_parser"
+    unloaded = 0
+    for pname in PROFILE_NAMES.values():
+        dest = APPARMOR_DIR / pname
+        if dest.exists():
+            _run_sudo([parser, "-R", str(dest)])
+            print(f"[OK] Unloaded {pname} from kernel (file kept at {dest})")
+            unloaded += 1
+    if unloaded == 0:
+        print("No bad-claudy profiles currently installed in /etc/apparmor.d/.")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    cfg = load_config(cfg_path) if cfg_path.exists() else {}
+    modes = get_kernel_profile_modes()
+    color = use_color()
+
+    print(_c(f"bad-claudy v{VERSION} — Status", "1", "36", enabled=color) + "\n")
+    for tname, pname in PROFILE_NAMES.items():
+        tcfg = cfg.get("targets", {}).get(tname, {})
+        cfg_state = f"enabled ({tcfg.get('mode', '?')})" if tcfg.get("enabled") else "disabled"
+        kernel_state = modes.get(pname, "not loaded")
+        if kernel_state == "enforce":
+            k_codes: tuple[str, ...] = ("1", "32")
+        elif kernel_state == "complain":
+            k_codes = ("1", "33")
+        else:
+            k_codes = ("2",)
+        k_fmt = _c(f"{kernel_state:10s}", *k_codes, enabled=color)
+        cfg_fmt = _c(cfg_state, "2", enabled=color) if cfg_state == "disabled" else cfg_state
+        print(f"  {_c(f'{tname:8s}', '1', enabled=color)} ({_c(pname, '2', enabled=color)}): kernel={k_fmt} | config={cfg_fmt}")
+
+    timer = _get_resume_timer_remaining()
+    if timer:
+        print(f"\n  {_c('Pause timer: ACTIVE', '1', '33', enabled=color)} (auto-resumes at {timer})")
+
+    if shutil.which("systemctl"):
+        ns = subprocess.run(
+            ["systemctl", "--user", "is-active", NOTIFY_SERVICE_NAME],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ns_state = ns.stdout.strip() or "inactive"
+        ns_fmt = _c(ns_state, "1", "32", enabled=color) if ns_state == "active" else _c(ns_state, "2", enabled=color)
+        print(f"  Desktop notifications: {ns_fmt}")
+
+    events = fetch_recent_events(since="24 hours ago", limit=50)
+    denied = sum(1 for e in events if e["status"] == "DENIED")
+    complain = sum(1 for e in events if e["status"] == "ALLOWED")
+    d_fmt = _c(f"{denied} denied", "31" if denied else "2", enabled=color)
+    c_fmt = _c(f"{complain} complain-logged", "33" if complain else "2", enabled=color)
+    print(f"  Events (last 24h): {d_fmt}, {c_fmt}")
+    if events:
+        print(f"\n  {_c('Most recent events:', '1', '36', enabled=color)}")
+        for ev in events[-5:]:
+            print(_fmt_event_line(ev, color=color, compact=True))
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    color = use_color()
+    if args.follow:
+        if not shutil.which("journalctl"):
+            print("`--follow` requires journalctl", file=sys.stderr)
+            return 1
+        print(_c("Streaming bad-claudy AppArmor events (Ctrl+C to stop)...", "2", enabled=color))
+        proc = subprocess.Popen(
+            ["journalctl", "-k", "-f", "-n", "20", "-o", "short-iso"],
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                ev = parse_aa_log_line(line)
+                if ev:
+                    print(_fmt_event_line(ev, color=color), flush=True)
+        except KeyboardInterrupt:
+            proc.terminate()
+        return 0
+
+    events = fetch_recent_events(since=args.since, limit=args.limit)
+    if not events:
+        print(f"No bad-claudy AppArmor events found since {args.since!r}.")
+        return 0
+    for ev in events:
+        print(_fmt_event_line(ev, color=color))
+    return 0
+
+
+def cmd_allow_or_deny(args: argparse.Namespace, key: str) -> int:
+    home = resolve_user_home()
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    cfg = load_config(cfg_path)
+
+    raw_input = args.path
+    if not raw_input.startswith(("~", "/")):
+        raw_input = str((Path.cwd() / raw_input).resolve())
+    expanded = expand_tilde(raw_input, home)
+    if Path(expanded).is_dir() and not raw_input.endswith(("/**", "/*")):
+        raw_input = raw_input.rstrip("/") + "/**"
+    portable = collapse_to_tilde(expand_tilde(raw_input, home), home)
+    validate_path(portable, key)
+
+    existing = cfg.get(key, [])
+    if portable in existing:
+        print(f"{portable!r} is already in {key}.")
+        return 0
+
+    raw_text = cfg_path.read_text(encoding="utf-8")
+    updated = insert_jsonc_array_item(raw_text, key, portable)
+    parse_jsonc(updated)
+    cfg_path.write_text(updated, encoding="utf-8")
+    print(f"[OK] Added {portable!r} to {key} in {cfg_path}")
+
+    if args.apply:
+        return _apply_targets(load_config(cfg_path), home)
+    print("Run `bad-claudy apply` to load the updated rule into AppArmor.")
+    return 0
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    if not cfg_path.exists():
+        print(f"Config not found at {cfg_path}. Run `bad-claudy init` first.", file=sys.stderr)
+        return 1
+    editor = (
+        os.environ.get("VISUAL")
+        or os.environ.get("EDITOR")
+        or shutil.which("nano")
+        or shutil.which("vi")
+    )
+    if not editor:
+        print(f"Set $EDITOR or edit {cfg_path} directly.")
+        return 1
+    return subprocess.run([editor, str(cfg_path)], check=False).returncode
+
+
+def cmd_notify(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    unit_dir = resolve_user_home() / ".config" / "systemd" / "user"
+    unit_file = unit_dir / NOTIFY_SERVICE_NAME
+
+    if args.action == "test":
+        ok, info = send_desktop_notification(
+            "bad-claudy: Notifications Ready",
+            "You will be alerted here whenever Claude hits a blocked or monitored path.",
+            urgency=1,
+        )
+        if ok:
+            print(f"[OK] Test notification sent via {info}.")
+            return 0
+        print(f"[FAIL] Could not send notification: {info}", file=sys.stderr)
+        return 1
+
+    if args.action == "on":
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        self_bin = str(Path(__file__).resolve())
+        unit_content = (
+            "[Unit]\n"
+            "Description=bad-claudy AppArmor Desktop Notifier\n"
+            "After=graphical-session.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f'ExecStart="{self_bin}" --config "{cfg_path}" _notify-daemon\n'
+            "Restart=on-failure\n"
+            "RestartSec=5\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+        unit_file.write_text(unit_content, encoding="utf-8")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        r = subprocess.run(["systemctl", "--user", "enable", "--now", NOTIFY_SERVICE_NAME], check=False)
+        if r.returncode == 0:
+            print(f"[OK] Enabled desktop notification service ({unit_file})")
+        return r.returncode
+
+    if args.action == "off":
+        subprocess.run(["systemctl", "--user", "disable", "--now", NOTIFY_SERVICE_NAME], check=False)
+        print("[OK] Disabled desktop notification service.")
+        return 0
+
+    if args.action == "status":
+        r = subprocess.run(
+            ["systemctl", "--user", "status", "--no-pager", NOTIFY_SERVICE_NAME],
+            check=False,
+        )
+        return r.returncode
+
+    return 1
+
+
+def cmd_uninstall(_args: argparse.Namespace) -> int:
+    print("Removing bad-claudy AppArmor profiles, timers, and notification service...")
+    _stop_resume_timer()
+    parser = shutil.which("apparmor_parser") or "/usr/sbin/apparmor_parser"
+    for pname in PROFILE_NAMES.values():
+        dest = APPARMOR_DIR / pname
+        if dest.exists():
+            _run_sudo([parser, "-R", str(dest)])
+            _run_sudo(["rm", "-f", str(dest)])
+            print(f"  [OK] Removed {dest}")
+
+    if shutil.which("dpkg-divert"):
+        check = subprocess.run(
+            ["dpkg-divert", "--list", str(DESKTOP_VENDOR_PROFILE)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if str(DESKTOP_VENDOR_PROFILE) in check.stdout:
+            _run_sudo(
+                ["dpkg-divert", "--local", "--rename", "--remove", str(DESKTOP_VENDOR_PROFILE)]
+            )
+            if DESKTOP_VENDOR_PROFILE.exists():
+                _run_sudo([parser, "-r", str(DESKTOP_VENDOR_PROFILE)])
+            print(f"  [OK] Restored diverted vendor profile {DESKTOP_VENDOR_PROFILE}")
+
+    unit_file = resolve_user_home() / ".config" / "systemd" / "user" / NOTIFY_SERVICE_NAME
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "disable", "--now", NOTIFY_SERVICE_NAME], check=False)
+    if unit_file.exists():
+        unit_file.unlink()
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        print(f"  [OK] Removed {unit_file}")
+
+    print("\nYour config (~/.config/bad-claudy/) was kept in case you reinstall.")
+    print("Delete it manually if you want a full wipe: rm -rf ~/.config/bad-claudy")
+    return 0
+
+
+def cmd_help(_args: argparse.Namespace) -> int:
+    print(
+        f"""bad-claudy v{VERSION} — Transparent AppArmor Shield for Claude CLI & Desktop
+
+Commands:
+  init [--force]             Create commented ~/.config/bad-claudy/config.jsonc
+  doctor                     Check AppArmor, journalctl, notifications, & config syntax
+  explain                    Plain-English summary of what your config allows & blocks
+  preview [cli|desktop]      Print exact generated AppArmor profile(s) (dry run)
+  apply [cli|desktop]        Validate & load profiles into AppArmor (requires sudo)
+  status                     Show live kernel mode, pause timer, notifier, & recent hits
+  pause [30m|--until-resume] Temporarily switch live sessions to complain (blocks nothing)
+  resume                     Cancel pause timer & immediately re-enforce live sessions
+  complain [cli|desktop]     Set mode=complain in config.jsonc and apply
+  enforce [cli|desktop]      Set mode=enforce in config.jsonc and apply
+  off                        Unload profiles from AppArmor kernel
+  logs [--follow] [--since]  View clean AppArmor hits for Claude only
+  allow <path> [--apply]     Add a path to allowPaths (preserving JSONC comments)
+  deny <path> [--apply]      Add a path to extraDenyPaths (preserving JSONC comments)
+  edit                       Open config.jsonc in your editor
+  notify on|off|status|test  Manage native desktop notifications (KDE/GNOME/XFCE)
+  uninstall                  Unload profiles, restore any dpkg-divert, & stop notifier
+
+Docs:   {default_readme_path()}
+Config: {default_config_path()}"""
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="bad-claudy",
+        description="Transparent, JSONC-configured AppArmor confinement for Claude CLI & Desktop.",
+    )
+    p.add_argument("--version", action="version", version=f"bad-claudy {VERSION}")
+    p.add_argument("--config", help="Path to config.jsonc (default: ~/.config/bad-claudy/config.jsonc)")
+    p.add_argument("--user", help=argparse.SUPPRESS)
+
+    sub = p.add_subparsers(dest="command")
+
+    s_init = sub.add_parser("init", help="Initialize ~/.config/bad-claudy/config.jsonc")
+    s_init.add_argument("--force", action="store_true", help="Overwrite existing config.jsonc")
+
+    sub.add_parser("doctor", help="Check system prerequisites and config syntax")
+    sub.add_parser("explain", help="Explain active allowlist and deny groups in plain English")
+
+    s_prev = sub.add_parser("preview", help="Print generated AppArmor profile(s) without applying")
+    s_prev.add_argument("target", nargs="?", choices=["cli", "desktop"])
+    s_prev.add_argument("--mode", choices=["complain", "enforce"], help="Preview with overridden mode")
+    s_prev.add_argument("--raw", action="store_true", help="Print plain AppArmor text without ANSI colors")
+
+    s_apply = sub.add_parser("apply", help="Validate and load AppArmor profiles (sudo)")
+    s_apply.add_argument("target", nargs="?", choices=["cli", "desktop"])
+
+    s_comp = sub.add_parser("complain", help="Switch config & kernel to complain mode (log only)")
+    s_comp.add_argument("target", nargs="?", choices=["cli", "desktop"])
+
+    s_enf = sub.add_parser("enforce", help="Switch config & kernel to enforce mode (block + log)")
+    s_enf.add_argument("target", nargs="?", choices=["cli", "desktop"])
+
+    s_pause = sub.add_parser("pause", help="Temporarily switch live sessions to complain mode")
+    s_pause.add_argument("duration", nargs="?", help="Duration like 15m, 30m, 2h (default from config)")
+    s_pause.add_argument("--until-resume", action="store_true", help="Pause indefinitely until `resume`")
+
+    sub.add_parser("resume", help="Cancel pause timer and re-enforce live sessions")
+    sub.add_parser("off", help="Unload bad-claudy profiles from AppArmor")
+    sub.add_parser("status", help="Show live kernel mode, timer, notifier, and recent events")
+
+    s_logs = sub.add_parser("logs", help="Show recent AppArmor events for Claude")
+    s_logs.add_argument("--follow", "-f", action="store_true", help="Stream live events")
+    s_logs.add_argument("--since", default="24 hours ago", help="journalctl --since window")
+    s_logs.add_argument("--limit", type=int, default=50, help="Max events to show")
+
+    s_allow = sub.add_parser("allow", help="Add a path to allowPaths in config.jsonc")
+    s_allow.add_argument("path", help="Directory or file path to allow")
+    s_allow.add_argument("--apply", action="store_true", help="Immediately apply after editing")
+
+    s_deny = sub.add_parser("deny", help="Add a path to extraDenyPaths in config.jsonc")
+    s_deny.add_argument("path", help="Directory or file path to audit-deny")
+    s_deny.add_argument("--apply", action="store_true", help="Immediately apply after editing")
+
+    sub.add_parser("edit", help="Open config.jsonc in your editor")
+
+    s_notify = sub.add_parser("notify", help="Manage desktop notifications")
+    s_notify.add_argument("action", choices=["on", "off", "status", "test"])
+
+    sub.add_parser("uninstall", help="Unload profiles, restore diversions, and stop notifier")
+    sub.add_parser("help", help="Show full command overview")
+
+    sub.add_parser("_notify-daemon", help=argparse.SUPPRESS)
+    sub.add_parser("_resume-now", help=argparse.SUPPRESS)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.command or args.command == "help":
+        return cmd_help(args)
+
+    try:
+        if args.command == "init":
+            return cmd_init(args)
+        if args.command == "doctor":
+            return cmd_doctor(args)
+        if args.command == "explain":
+            return cmd_explain(args)
+        if args.command == "preview":
+            return cmd_preview(args)
+        if args.command == "apply":
+            return cmd_apply(args)
+        if args.command == "complain":
+            return cmd_mode(args, "complain")
+        if args.command == "enforce":
+            return cmd_mode(args, "enforce")
+        if args.command == "pause":
+            return cmd_pause(args)
+        if args.command == "resume":
+            return cmd_resume(args)
+        if args.command == "off":
+            return cmd_off(args)
+        if args.command == "status":
+            return cmd_status(args)
+        if args.command == "logs":
+            return cmd_logs(args)
+        if args.command == "allow":
+            return cmd_allow_or_deny(args, "allowPaths")
+        if args.command == "deny":
+            return cmd_allow_or_deny(args, "extraDenyPaths")
+        if args.command == "edit":
+            return cmd_edit(args)
+        if args.command == "notify":
+            return cmd_notify(args)
+        if args.command == "uninstall":
+            return cmd_uninstall(args)
+        if args.command == "_notify-daemon":
+            cfg_path = Path(args.config) if args.config else default_config_path()
+            return run_notify_daemon(cfg_path)
+        if args.command == "_resume-now":
+            return cmd_resume(args)
+    except (FileNotFoundError, ValueError, KeyError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
